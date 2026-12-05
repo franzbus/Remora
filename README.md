@@ -48,8 +48,8 @@ python3 -u voice_agent_bridge.py          # start the bridge; click button, spea
 | `play_clip.py`          | Plays a saved WAV out the device speaker. |
 
 ## Backend (`backend/`)
-A cloud FastAPI service (`POST /converse`: audio in → ElevenLabs STT → Nebius Token Factory LLM →
-ElevenLabs TTS → audio out) for running the voice pipeline without the local bridge.
+A cloud version of `voice_agent_bridge.py`. Boards connect over WiFi/WebSocket and the backend
+relays their audio to the same ElevenLabs agent, so you don't need a computer for each board.
 See [`backend/README.md`](backend/README.md).
 
 ## Notes

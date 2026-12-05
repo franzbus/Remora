@@ -1,168 +1,243 @@
-import os
+"""Remora backend: cloud relay between Atech boards and an ElevenLabs Conversational AI agent.
+
+This is the server-side version of the repo's `voice_agent_bridge.py`. Speech-to-text, the LLM
+and text-to-speech all run inside the ElevenLabs agent. This service only relays audio, so one
+instance can serve many boards and you can run as many instances as you need.
+
+Device protocol (WebSocket at /ws, optionally ?token=<DEVICE_TOKEN>):
+
+  board -> backend
+    binary frame                  raw mic audio, 16 kHz mono 16-bit little-endian PCM
+    text {"type": "start"}        button pressed: the user started speaking
+    text {"type": "end"}          button pressed again: the user finished speaking
+
+  backend -> board
+    binary frame                  reply audio, 16 kHz mono 16-bit PCM, at most SPEAKER_CHUNK bytes
+    text {"type": "interrupt"}    user barged in: stop the speaker and drop queued audio
+    text {"type": "user_transcript", "text": ...}
+    text {"type": "agent_response",  "text": ...}
+    text {"type": "session_started", "conversation_id": ...}
+    text {"type": "session_ended"}
+    text {"type": "error", "detail": ...}   the ElevenLabs session could not be opened
+
+The board's WebSocket stays open. The ElevenLabs session behind it opens on demand (button press
+or first audio) and closes after IDLE_TIMEOUT seconds without activity, or when ElevenLabs ends
+it. The next button press opens a new one. Idle boards therefore don't use ElevenLabs
+conversation minutes or concurrency slots.
+"""
+import asyncio
+import base64
+import hmac
+import json
 import logging
-from contextlib import asynccontextmanager
-from urllib.parse import quote
+import os
+import time
 
 import httpx
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import Response
-from openai import AsyncOpenAI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("remora")
 
-# --- Configuration from environment variables (injected via SecretStash) ---
+# --- Configuration (environment variables) ---
 ELEVENLABS_API_KEY = os.environ["ELEVENLABS_API_KEY"]
-NEBIUS_API_KEY = os.environ["NEBIUS_API_KEY"]
+ELEVENLABS_AGENT_ID = os.environ["ELEVENLABS_AGENT_ID"]   # created by ../create_agent.py
+ELEVENLABS_API_BASE = os.getenv("ELEVENLABS_API_BASE", "https://api.elevenlabs.io")
+DEVICE_TOKEN = os.getenv("DEVICE_TOKEN", "")              # if set, boards must send ?token=
+IDLE_TIMEOUT = float(os.getenv("IDLE_TIMEOUT", "60"))     # seconds before closing an idle EL session
+SKIP_GREETING = os.getenv("SKIP_GREETING", "true").lower() == "true"
+SPEAKER_CHUNK = int(os.getenv("SPEAKER_CHUNK", "1024"))   # bytes per frame to the board (~32 ms)
 
-ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
-ELEVENLABS_STT_MODEL = os.getenv("ELEVENLABS_STT_MODEL", "scribe_v1")
-ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")  # Rachel
-ELEVENLABS_TTS_MODEL = os.getenv("ELEVENLABS_TTS_MODEL", "eleven_flash_v2_5")
+# Same end-of-turn trick as voice_agent_bridge.py: 1 s of silence lets the agent's VAD close the turn.
+END_OF_TURN_SILENCE = b"\x00\x00" * 16000
 
-TOKEN_FACTORY_MODEL = os.getenv("TOKEN_FACTORY_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast")
-
-SYSTEM_PROMPT = os.getenv(
-    "SYSTEM_PROMPT",
-    "You are a helpful voice assistant. Keep responses concise — under 3 sentences."
-)
-
-# --- Clients ---
-token_factory = AsyncOpenAI(
-    base_url="https://api.tokenfactory.nebius.com/v1/",
-    api_key=NEBIUS_API_KEY,
-)
-
-http_client: httpx.AsyncClient | None = None
+app = FastAPI()
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global http_client
-    http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0))
-    yield
-    await http_client.aclose()
+async def get_signed_url() -> str:
+    """Get a short-lived signed WebSocket URL for the private agent (the API key stays server-side)."""
+    async with httpx.AsyncClient(base_url=ELEVENLABS_API_BASE, timeout=10.0) as client:
+        r = await client.get(
+            "/v1/convai/conversation/get-signed-url",
+            params={"agent_id": ELEVENLABS_AGENT_ID},
+            headers={"xi-api-key": ELEVENLABS_API_KEY},
+        )
+        r.raise_for_status()
+        return r.json()["signed_url"]
 
 
-app = FastAPI(lifespan=lifespan)
+class DeviceSession:
+    """One connected board, plus the ElevenLabs conversation currently open for it (if any)."""
+
+    def __init__(self, ws: WebSocket, device_id: str):
+        self.ws = ws
+        self.device_id = device_id
+        self.send_lock = asyncio.Lock()
+        self.upstream: ClientConnection | None = None
+        self.upstream_reader: asyncio.Task | None = None
+        self.upstream_lock = asyncio.Lock()
+        self.last_activity = time.monotonic()
+        self.last_interrupt_id = 0
+        self.user_spoke = False   # becomes True after the first user transcript in a session
+
+    # ---- sending to the board ----
+    async def send_json(self, obj: dict):
+        async with self.send_lock:
+            await self.ws.send_text(json.dumps(obj))
+
+    async def send_audio(self, pcm: bytes):
+        async with self.send_lock:
+            for i in range(0, len(pcm), SPEAKER_CHUNK):
+                await self.ws.send_bytes(pcm[i:i + SPEAKER_CHUNK])
+
+    # ---- ElevenLabs session lifecycle ----
+    async def ensure_upstream(self) -> ClientConnection:
+        async with self.upstream_lock:
+            if self.upstream is not None:
+                return self.upstream
+            url = await get_signed_url()
+            self.upstream = await connect(url, max_size=2 ** 22, open_timeout=10)
+            await self.upstream.send(json.dumps({"type": "conversation_initiation_client_data"}))
+            self.last_interrupt_id = 0
+            self.user_spoke = False
+            self.upstream_reader = asyncio.create_task(self._read_upstream(self.upstream))
+            log.info("[%s] ElevenLabs session opened", self.device_id)
+            return self.upstream
+
+    async def close_upstream(self, reason: str):
+        async with self.upstream_lock:
+            up, reader = self.upstream, self.upstream_reader
+            self.upstream, self.upstream_reader = None, None
+        if up is None:
+            return
+        if reader is not None and reader is not asyncio.current_task():
+            reader.cancel()
+        try:
+            await up.close()
+        except Exception:
+            pass
+        log.info("[%s] ElevenLabs session closed (%s)", self.device_id, reason)
+        try:
+            await self.send_json({"type": "session_ended"})
+        except Exception:
+            pass
+
+    async def open_upstream_or_report(self) -> ClientConnection | None:
+        """Open the ElevenLabs session. On failure, tell the board instead of dropping its connection."""
+        try:
+            return await self.ensure_upstream()
+        except Exception as e:
+            log.error("[%s] could not open ElevenLabs session: %s", self.device_id, e)
+            await self.send_json({"type": "error", "detail": "voice agent unavailable"})
+            return None
+
+    async def send_upstream_audio(self, pcm: bytes):
+        up = await self.open_upstream_or_report()
+        if up is None:
+            return
+        self.last_activity = time.monotonic()
+        try:
+            await up.send(json.dumps({"user_audio_chunk": base64.b64encode(pcm).decode()}))
+        except ConnectionClosed:
+            await self.close_upstream("closed while sending")
+
+    # ---- ElevenLabs -> board ----
+    async def _read_upstream(self, up: ClientConnection):
+        try:
+            async for raw in up:
+                await self._handle_upstream(up, json.loads(raw))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("[%s] upstream error: %s", self.device_id, e)
+        if self.upstream is up:   # ElevenLabs ended the session itself (timeout, max duration, error)
+            await self.close_upstream("ended by ElevenLabs")
+
+    async def _handle_upstream(self, up: ClientConnection, msg: dict):
+        t = msg.get("type")
+        if t == "ping":
+            ev = msg["ping_event"]
+            await up.send(json.dumps({"type": "pong", "event_id": ev["event_id"]}))
+        elif t == "audio":
+            ev = msg["audio_event"]
+            if int(ev["event_id"]) <= self.last_interrupt_id:
+                return   # belongs to a reply the user already interrupted
+            if SKIP_GREETING and not self.user_spoke:
+                return   # the agent's first_message would talk over the user's question
+            self.last_activity = time.monotonic()
+            await self.send_audio(base64.b64decode(ev["audio_base_64"]))
+        elif t == "interruption":
+            self.last_interrupt_id = int(msg["interruption_event"]["event_id"])
+            await self.send_json({"type": "interrupt"})
+        elif t == "user_transcript":
+            text = msg["user_transcription_event"]["user_transcript"]
+            self.user_spoke = True
+            log.info("[%s] You:   %s", self.device_id, text)
+            await self.send_json({"type": "user_transcript", "text": text})
+        elif t == "agent_response":
+            text = msg["agent_response_event"]["agent_response"]
+            if SKIP_GREETING and not self.user_spoke:
+                return
+            log.info("[%s] Agent: %s", self.device_id, text)
+            await self.send_json({"type": "agent_response", "text": text})
+        elif t == "conversation_initiation_metadata":
+            cid = msg["conversation_initiation_metadata_event"]["conversation_id"]
+            await self.send_json({"type": "session_started", "conversation_id": cid})
+        # other event types (tool calls, corrections, VAD scores, ...) are ignored, as in the bridge
+
+    # ---- idle watchdog ----
+    async def idle_watchdog(self):
+        while True:
+            await asyncio.sleep(5)
+            if self.upstream is not None and time.monotonic() - self.last_activity > IDLE_TIMEOUT:
+                await self.close_upstream("idle")
+
+    # ---- board -> ElevenLabs ----
+    async def run(self):
+        watchdog = asyncio.create_task(self.idle_watchdog())
+        try:
+            while True:
+                msg = await self.ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                if msg.get("bytes"):
+                    await self.send_upstream_audio(msg["bytes"])
+                elif msg.get("text"):
+                    try:
+                        ctrl = json.loads(msg["text"]).get("type")
+                    except (ValueError, AttributeError):
+                        continue
+                    if ctrl == "start":
+                        self.last_activity = time.monotonic()
+                        await self.open_upstream_or_report()   # open the session while the user talks
+                    elif ctrl == "end" and self.upstream is not None:
+                        await self.send_upstream_audio(END_OF_TURN_SILENCE)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            watchdog.cancel()
+            await self.close_upstream("device disconnected")
 
 
-# --- ElevenLabs STT ---
-async def speech_to_text(audio_bytes: bytes, content_type: str) -> str:
-    """Send audio to ElevenLabs Speech-to-Text and return the transcript."""
-    ext_map = {
-        "audio/wav": "audio.wav",
-        "audio/x-wav": "audio.wav",
-        "audio/mpeg": "audio.mp3",
-        "audio/mp3": "audio.mp3",
-        "audio/webm": "audio.webm",
-        "audio/ogg": "audio.ogg",
-        "audio/flac": "audio.flac",
-        "application/octet-stream": "audio.wav",
-    }
-    filename = ext_map.get(content_type, "audio.wav")
-
-    response = await http_client.post(
-        f"{ELEVENLABS_BASE_URL}/speech-to-text",
-        headers={"xi-api-key": ELEVENLABS_API_KEY},
-        files={"file": (filename, audio_bytes, content_type)},
-        data={"model_id": ELEVENLABS_STT_MODEL},
-    )
-
-    if response.status_code != 200:
-        logger.error(f"ElevenLabs STT error {response.status_code}: {response.text}")
-        raise HTTPException(status_code=502, detail="Speech-to-text failed")
-
-    result = response.json()
-    transcript = result.get("text", "").strip()
-    logger.info(f"STT transcript: {transcript}")
-    return transcript
+@app.websocket("/ws")
+async def device_ws(ws: WebSocket):
+    token = ws.query_params.get("token", "")
+    if DEVICE_TOKEN and not hmac.compare_digest(token, DEVICE_TOKEN):
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    await ws.accept()
+    device_id = ws.query_params.get("device", f"{ws.client.host}:{ws.client.port}")
+    log.info("[%s] device connected", device_id)
+    session = DeviceSession(ws, device_id)
+    try:
+        await session.run()
+    except Exception:
+        log.exception("[%s] session crashed", device_id)
+    log.info("[%s] device disconnected", device_id)
 
 
-# --- Token Factory LLM ---
-async def generate_response(transcript: str) -> str:
-    """Send transcript to Token Factory LLM and return the response text."""
-    completion = await token_factory.chat.completions.create(
-        model=TOKEN_FACTORY_MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": transcript},
-        ],
-        max_tokens=150,
-        temperature=0.7,
-    )
-
-    reply = completion.choices[0].message.content.strip()
-    logger.info(f"LLM response: {reply}")
-    return reply
-
-
-# --- ElevenLabs TTS ---
-async def text_to_speech(text: str) -> bytes:
-    """Send text to ElevenLabs TTS and return audio bytes."""
-    response = await http_client.post(
-        f"{ELEVENLABS_BASE_URL}/text-to-speech/{ELEVENLABS_VOICE_ID}",
-        headers={
-            "xi-api-key": ELEVENLABS_API_KEY,
-            "Content-Type": "application/json",
-        },
-        json={
-            "text": text,
-            "model_id": ELEVENLABS_TTS_MODEL,
-        },
-        params={"output_format": "mp3_44100_128"},
-    )
-
-    if response.status_code != 200:
-        logger.error(f"ElevenLabs TTS error {response.status_code}: {response.text}")
-        raise HTTPException(status_code=502, detail="Text-to-speech failed")
-
-    return response.content
-
-
-# --- Main endpoint ---
-@app.post("/converse")
-async def converse(request: Request):
-    """
-    Full pipeline: audio in → STT → LLM → TTS → audio out.
-
-    Device sends: POST /converse with audio bytes in the body.
-    Device receives: audio/mpeg response body.
-    """
-    audio_bytes = await request.body()
-    content_type = request.headers.get("content-type", "application/octet-stream")
-
-    if not audio_bytes:
-        raise HTTPException(status_code=400, detail="Empty audio body")
-
-    logger.info(f"Received {len(audio_bytes)} bytes of audio ({content_type})")
-
-    # Step 1: Speech to text
-    transcript = await speech_to_text(audio_bytes, content_type)
-    if not transcript:
-        raise HTTPException(status_code=422, detail="Could not transcribe audio")
-
-    # Step 2: LLM reasoning
-    reply_text = await generate_response(transcript)
-
-    # Step 3: Text to speech
-    audio_response = await text_to_speech(reply_text)
-
-    logger.info(f"Returning {len(audio_response)} bytes of audio")
-
-    return Response(
-        content=audio_response,
-        media_type="audio/mpeg",
-        # Headers can only carry Latin-1 text, so URL-encode them as UTF-8.
-        # The device must URL-decode these values.
-        headers={
-            "X-Transcript": quote(transcript),
-            "X-Reply-Text": quote(reply_text),
-        },
-    )
-
-
-# --- Health check ---
 @app.get("/health")
 async def health():
     return {"status": "ok"}
