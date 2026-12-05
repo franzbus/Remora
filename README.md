@@ -47,6 +47,11 @@ python3 -u voice_agent_bridge.py          # start the bridge; click button, spea
 | `dashboard.py`          | Terminal live level meter + transcripts. |
 | `play_clip.py`          | Plays a saved WAV out the device speaker. |
 
+## Backend (`backend/`)
+A cloud FastAPI service (`POST /converse`: audio in → ElevenLabs STT → Nebius Token Factory LLM →
+ElevenLabs TTS → audio out) for running the voice pipeline without the local bridge.
+See [`backend/README.md`](backend/README.md).
+
 ## Notes
 - **Audio format everywhere is 16 kHz mono 16-bit PCM** (matches the mic/speaker).
 - On-device recording maxes at ~3 s (mic buffer); unlimited length requires streaming.
