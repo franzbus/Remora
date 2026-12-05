@@ -4,7 +4,10 @@ This is the server-side version of the repo's `voice_agent_bridge.py`. Speech-to
 and text-to-speech all run inside the ElevenLabs agent. This service only relays audio, so one
 instance can serve many boards and you can run as many instances as you need.
 
-Device protocol (WebSocket at /ws, optionally ?token=<DEVICE_TOKEN>):
+Device protocol (WebSocket at /ws). The board identifies itself with two request headers:
+    X-Remora-Board-Id: <board id>             required; unique per board (e.g. remora-<chip MAC>)
+    X-Remora-Network-Token: <token>           required when REMORA_NETWORK_TOKEN is set
+They are headers rather than URL query parameters so the token doesn't end up in access logs.
 
   board -> backend
     binary frame                  raw mic audio, 16 kHz mono 16-bit little-endian PCM
@@ -32,6 +35,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 
 import httpx
@@ -46,7 +50,7 @@ log = logging.getLogger("remora")
 ELEVENLABS_API_KEY = os.environ["ELEVENLABS_API_KEY"]
 ELEVENLABS_AGENT_ID = os.environ["ELEVENLABS_AGENT_ID"]   # created by ../create_agent.py
 ELEVENLABS_API_BASE = os.getenv("ELEVENLABS_API_BASE", "https://api.elevenlabs.io")
-DEVICE_TOKEN = os.getenv("DEVICE_TOKEN", "")              # if set, boards must send ?token=
+REMORA_NETWORK_TOKEN = os.getenv("REMORA_NETWORK_TOKEN", "")   # if set, boards must send it
 IDLE_TIMEOUT = float(os.getenv("IDLE_TIMEOUT", "60"))     # seconds before closing an idle EL session
 SKIP_GREETING = os.getenv("SKIP_GREETING", "true").lower() == "true"
 SPEAKER_CHUNK = int(os.getenv("SPEAKER_CHUNK", "1024"))   # bytes per frame to the board (~32 ms)
@@ -57,6 +61,8 @@ PCM_BYTES_PER_SEC = 16000 * 2
 
 # Same end-of-turn trick as voice_agent_bridge.py: 1 s of silence lets the agent's VAD close the turn.
 END_OF_TURN_SILENCE = b"\x00\x00" * 16000
+
+BOARD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 app = FastAPI()
 
@@ -76,9 +82,9 @@ async def get_signed_url() -> str:
 class DeviceSession:
     """One connected board, plus the ElevenLabs conversation currently open for it (if any)."""
 
-    def __init__(self, ws: WebSocket, device_id: str):
+    def __init__(self, ws: WebSocket, board_id: str):
         self.ws = ws
-        self.device_id = device_id
+        self.board_id = board_id
         self.send_lock = asyncio.Lock()
         self.upstream: ClientConnection | None = None
         self.upstream_reader: asyncio.Task | None = None
@@ -127,11 +133,16 @@ class DeviceSession:
                 return self.upstream
             url = await get_signed_url()
             self.upstream = await connect(url, max_size=2 ** 22, open_timeout=10)
-            await self.upstream.send(json.dumps({"type": "conversation_initiation_client_data"}))
+            # user_id tags the conversation in ElevenLabs with this board, so conversations can
+            # later be traced back to a board (and, once boards are linked to users, to a user).
+            await self.upstream.send(json.dumps({
+                "type": "conversation_initiation_client_data",
+                "user_id": self.board_id,
+            }))
             self.last_interrupt_id = 0
             self.user_spoke = False
             self.upstream_reader = asyncio.create_task(self._read_upstream(self.upstream))
-            log.info("[%s] ElevenLabs session opened", self.device_id)
+            log.info("[%s] ElevenLabs session opened", self.board_id)
             return self.upstream
 
     async def close_upstream(self, reason: str):
@@ -146,7 +157,7 @@ class DeviceSession:
             await up.close()
         except Exception:
             pass
-        log.info("[%s] ElevenLabs session closed (%s)", self.device_id, reason)
+        log.info("[%s] ElevenLabs session closed (%s)", self.board_id, reason)
         try:
             await self.send_json({"type": "session_ended"})
         except Exception:
@@ -157,7 +168,7 @@ class DeviceSession:
         try:
             return await self.ensure_upstream()
         except Exception as e:
-            log.error("[%s] could not open ElevenLabs session: %s", self.device_id, e)
+            log.error("[%s] could not open ElevenLabs session: %s", self.board_id, e)
             await self.send_json({"type": "error", "detail": "voice agent unavailable"})
             return None
 
@@ -179,7 +190,7 @@ class DeviceSession:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.warning("[%s] upstream error: %s", self.device_id, e)
+            log.warning("[%s] upstream error: %s", self.board_id, e)
         if self.upstream is up:   # ElevenLabs ended the session itself (timeout, max duration, error)
             await self.close_upstream("ended by ElevenLabs")
 
@@ -203,13 +214,13 @@ class DeviceSession:
         elif t == "user_transcript":
             text = msg["user_transcription_event"]["user_transcript"]
             self.user_spoke = True
-            log.info("[%s] You:   %s", self.device_id, text)
+            log.info("[%s] You:   %s", self.board_id, text)
             await self.send_json({"type": "user_transcript", "text": text})
         elif t == "agent_response":
             text = msg["agent_response_event"]["agent_response"]
             if SKIP_GREETING and not self.user_spoke:
                 return
-            log.info("[%s] Agent: %s", self.device_id, text)
+            log.info("[%s] Agent: %s", self.board_id, text)
             await self.send_json({"type": "agent_response", "text": text})
         elif t == "conversation_initiation_metadata":
             cid = msg["conversation_initiation_metadata_event"]["conversation_id"]
@@ -255,19 +266,24 @@ class DeviceSession:
 
 @app.websocket("/ws")
 async def device_ws(ws: WebSocket):
-    token = ws.query_params.get("token", "")
-    if DEVICE_TOKEN and not hmac.compare_digest(token, DEVICE_TOKEN):
+    token = ws.headers.get("x-remora-network-token", "")
+    if REMORA_NETWORK_TOKEN and not hmac.compare_digest(token, REMORA_NETWORK_TOKEN):
+        log.warning("rejected connection from %s: bad network token", ws.client.host)
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    board_id = ws.headers.get("x-remora-board-id", "")
+    if not BOARD_ID_RE.match(board_id):
+        log.warning("rejected connection from %s: missing or invalid board id", ws.client.host)
         await ws.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     await ws.accept()
-    device_id = ws.query_params.get("device", f"{ws.client.host}:{ws.client.port}")
-    log.info("[%s] device connected", device_id)
-    session = DeviceSession(ws, device_id)
+    log.info("[%s] board connected", board_id)
+    session = DeviceSession(ws, board_id)
     try:
         await session.run()
     except Exception:
-        log.exception("[%s] session crashed", device_id)
-    log.info("[%s] device disconnected", device_id)
+        log.exception("[%s] session crashed", board_id)
+    log.info("[%s] board disconnected", board_id)
 
 
 @app.get("/health")

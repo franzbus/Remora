@@ -22,7 +22,9 @@ cp config.example.h config.h     # then edit config.h
 | `WIFI_SSID`, `WIFI_PASS` | your 2.4 GHz network |
 | `BACKEND_HOST`, `BACKEND_PORT` | where the backend runs: your computer's LAN IP and `8000` for local testing, or your deployment's host and `443` |
 | `BACKEND_TLS` | `true` for a `wss://` deployment. The certificate is **not** verified (encrypted, but not authenticated) |
-| `DEVICE_TOKEN` | the backend's `DEVICE_TOKEN` |
+| `REMORA_NETWORK_TOKEN` | the backend's `REMORA_NETWORK_TOKEN` (shared by all boards) |
+
+The board id is not configured: it is `remora-<chip MAC>`, read from the chip. `atech monitor` prints it at boot as `board_id`.
 
 If `config.h` is missing, `atech build` stops with a message telling you to create it.
 

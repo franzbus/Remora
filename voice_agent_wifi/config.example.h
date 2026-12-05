@@ -10,4 +10,4 @@
 #define BACKEND_HOST  "192.168.1.10"          // backend host name or LAN IP
 #define BACKEND_PORT  8000                    // 443 for a TLS deployment
 #define BACKEND_TLS   false                   // true = wss:// (encrypted, no certificate check)
-#define DEVICE_TOKEN  "YOUR_DEVICE_TOKEN"     // the backend's DEVICE_TOKEN
+#define REMORA_NETWORK_TOKEN "YOUR_REMORA_NETWORK_TOKEN"   // must match the backend's REMORA_NETWORK_TOKEN

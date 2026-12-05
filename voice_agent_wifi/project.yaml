@@ -142,11 +142,19 @@ code:
     WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-    static char path[192];
-    snprintf(path, sizeof(path), "/ws?token=%s&device=remora-%06X",
-             DEVICE_TOKEN, (uint32_t)(ESP.getEfuseMac() & 0xFFFFFF));
-    if (BACKEND_TLS) ws.beginSSL(BACKEND_HOST, BACKEND_PORT, path);
-    else             ws.begin(BACKEND_HOST, BACKEND_PORT, path);
+    // Board id: "remora-" + the chip's factory MAC (48 bits, unique per chip, survives reflashing).
+    // The backend uses it to tell boards apart (and later to link a board to a user).
+    static char boardId[24];
+    snprintf(boardId, sizeof(boardId), "remora-%012llX", (unsigned long long)ESP.getEfuseMac());
+    logEvent("board_id", (String("\"") + boardId + "\"").c_str());
+
+    // Identity + network token go in headers, not the URL, so they stay out of server logs.
+    static char headers[256];
+    snprintf(headers, sizeof(headers), "X-Remora-Board-Id: %s\r\nX-Remora-Network-Token: %s",
+             boardId, REMORA_NETWORK_TOKEN);
+    ws.setExtraHeaders(headers);
+    if (BACKEND_TLS) ws.beginSSL(BACKEND_HOST, BACKEND_PORT, "/ws");
+    else             ws.begin(BACKEND_HOST, BACKEND_PORT, "/ws");
     ws.onEvent(onWs);
     ws.setReconnectInterval(2000);                // reconnects on its own after drops
     ws.enableHeartbeat(15000, 3000, 2);           // notice a dead connection within ~20 s

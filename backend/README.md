@@ -18,9 +18,21 @@ connects over WiFi instead of USB to a Mac, and the backend relays its audio to 
   silence. Idle boards don't use conversation minutes or the plan's concurrent-conversation limit.
   The agent remembers earlier questions while a session is open.
 - **The API key stays on the server.** The backend gets short-lived signed URLs from ElevenLabs.
-  Boards only need `DEVICE_TOKEN`.
+  Boards only need `REMORA_NETWORK_TOKEN`.
 
-## Device protocol (`/ws?token=<DEVICE_TOKEN>&device=<optional-name>`)
+## Device protocol (`/ws`)
+Each board identifies itself with two headers on the WebSocket request. They are headers, not
+URL parameters, so the token doesn't appear in access logs:
+
+| Header | Meaning |
+|--------|---------|
+| `X-Remora-Board-Id` | **required.** Unique board id, `[A-Za-z0-9_-]{1,64}`. The firmware sends `remora-<chip MAC>`. Used in logs and passed to ElevenLabs as the conversation's `user_id`, so every conversation is tagged with its board |
+| `X-Remora-Network-Token` | must equal `REMORA_NETWORK_TOKEN` when that is set. One shared secret for all boards |
+
+A connection with a missing or invalid board id, or a wrong token, is rejected (HTTP 403) before
+any ElevenLabs session opens. Linking boards to users isn't built yet. The board id is the key
+it would use.
+
 | Direction | Frame | Meaning |
 |-----------|-------|---------|
 | board → backend | binary | mic audio, 16 kHz mono s16le PCM (e.g. 1024-byte chunks) |
@@ -37,7 +49,7 @@ The board should reconnect automatically if the WebSocket drops.
 ## Configuration
 Set environment variables; see [`.env.example`](.env.example). `ELEVENLABS_API_KEY` and
 `ELEVENLABS_AGENT_ID` are required. Use the agent from [`../create_agent.py`](../create_agent.py).
-It already outputs `pcm_16000`, which the board plays directly. Set `DEVICE_TOKEN` in any
+It already outputs `pcm_16000`, which the board plays directly. Set `REMORA_NETWORK_TOKEN` in any
 deployment that's reachable from the internet. Without it, anyone could use your ElevenLabs credits.
 
 ## Run locally
@@ -54,7 +66,7 @@ python3 test_client.py question.wav ws://localhost:8000/ws reply.wav
 ## Docker
 ```bash
 docker build -t remora-backend backend/
-docker run -p 8000:8000 -e ELEVENLABS_API_KEY -e ELEVENLABS_AGENT_ID -e DEVICE_TOKEN remora-backend
+docker run -p 8000:8000 -e ELEVENLABS_API_KEY -e ELEVENLABS_AGENT_ID -e REMORA_NETWORK_TOKEN remora-backend
 ```
 
 ## Firmware
