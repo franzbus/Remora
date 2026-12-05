@@ -186,6 +186,7 @@ def main():
             callback_user_transcript=lambda t: print(f"  You:   {t}"),
             callback_agent_response=lambda t: print(f"  Agent: {t}"),
         )
+        backoff = 1.0
         try:
             conv.start_session()
             print("[bridge] session live" + (" (listening...)" if first else " (reconnected)"))
@@ -195,6 +196,9 @@ def main():
         except KeyboardInterrupt:
             stop = True
             print("\n[bridge] quitting...")
+        except Exception as e:                 # network/DNS/WS hiccup: don't die, retry
+            backoff = 3.0
+            print(f"[bridge] session error ({type(e).__name__}: {e}); retrying in {backoff:.0f}s...")
         finally:
             try:
                 conv.end_session()
@@ -202,7 +206,7 @@ def main():
                 pass
             ai.stop()
         if not stop:
-            time.sleep(1.0)                    # brief pause, then a fresh session
+            time.sleep(backoff)                # brief pause, then a fresh session
 
     board.close()
     print("[bridge] bye")
