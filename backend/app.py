@@ -53,14 +53,23 @@ ELEVENLABS_API_BASE = os.getenv("ELEVENLABS_API_BASE", "https://api.elevenlabs.i
 REMORA_NETWORK_TOKEN = os.getenv("REMORA_NETWORK_TOKEN", "")   # if set, boards must send it
 IDLE_TIMEOUT = float(os.getenv("IDLE_TIMEOUT", "60"))     # seconds before closing an idle EL session
 SKIP_GREETING = os.getenv("SKIP_GREETING", "true").lower() == "true"
+# Values for the agent's {{dynamic variables}} (JSON object), sent when each conversation starts.
+# An agent whose first message or prompt uses variables won't start without them. Later these can
+# come from the middleware per board/user; for now they're the same for every board.
+DYNAMIC_VARIABLES = json.loads(os.getenv("ELEVENLABS_DYNAMIC_VARIABLES", "{}"))
+if not isinstance(DYNAMIC_VARIABLES, dict):
+    raise SystemExit("ELEVENLABS_DYNAMIC_VARIABLES must be a JSON object")
 SPEAKER_CHUNK = int(os.getenv("SPEAKER_CHUNK", "1024"))   # bytes per frame to the board (~32 ms)
 # Reply audio is sent at playback speed, at most this far ahead of what the board has played.
 # The board buffers ~2 s, so keep this well below that. It replaces the bridge's per-chunk ack.
 AUDIO_LEAD = float(os.getenv("AUDIO_LEAD_MS", "500")) / 1000
 PCM_BYTES_PER_SEC = 16000 * 2
 
-# Same end-of-turn trick as voice_agent_bridge.py: 1 s of silence lets the agent's VAD close the turn.
-END_OF_TURN_SILENCE = b"\x00\x00" * 16000
+# After the board's "end", stream silence in real time until the agent has transcribed the turn
+# (or END_SILENCE_SEC passes). Real-time turn detection (e.g. turn_v3 / scribe live) only closes a
+# turn while audio keeps arriving; a burst of silence followed by nothing never ends the turn.
+END_SILENCE_SEC = float(os.getenv("END_SILENCE_SEC", "4"))
+SILENCE_FRAME = b"\x00\x00" * 512          # 32 ms
 
 BOARD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -95,6 +104,8 @@ class DeviceSession:
         self.audio_q: asyncio.Queue[bytes] = asyncio.Queue()   # reply audio waiting to be paced out
         self.play_until = 0.0     # monotonic time at which the board finishes what we've sent
         self.audio_gen = 0        # bumped on every interruption
+        self.silence_task: asyncio.Task | None = None
+        self.turn_transcribed = asyncio.Event()   # set when the agent transcribes the user's turn
 
     # ---- sending to the board ----
     async def send_json(self, obj: dict):
@@ -135,10 +146,10 @@ class DeviceSession:
             self.upstream = await connect(url, max_size=2 ** 22, open_timeout=10)
             # user_id tags the conversation in ElevenLabs with this board, so conversations can
             # later be traced back to a board (and, once boards are linked to users, to a user).
-            await self.upstream.send(json.dumps({
-                "type": "conversation_initiation_client_data",
-                "user_id": self.board_id,
-            }))
+            init = {"type": "conversation_initiation_client_data", "user_id": self.board_id}
+            if DYNAMIC_VARIABLES:
+                init["dynamic_variables"] = DYNAMIC_VARIABLES
+            await self.upstream.send(json.dumps(init))
             self.last_interrupt_id = 0
             self.user_spoke = False
             self.upstream_reader = asyncio.create_task(self._read_upstream(self.upstream))
@@ -192,7 +203,7 @@ class DeviceSession:
         except Exception as e:
             log.warning("[%s] upstream error: %s", self.board_id, e)
         if self.upstream is up:   # ElevenLabs ended the session itself (timeout, max duration, error)
-            await self.close_upstream("ended by ElevenLabs")
+            await self.close_upstream(f"ended by ElevenLabs: code={up.close_code} reason={up.close_reason!r}")
 
     async def _handle_upstream(self, up: ClientConnection, msg: dict):
         t = msg.get("type")
@@ -214,6 +225,7 @@ class DeviceSession:
         elif t == "user_transcript":
             text = msg["user_transcription_event"]["user_transcript"]
             self.user_spoke = True
+            self.turn_transcribed.set()
             log.info("[%s] You:   %s", self.board_id, text)
             await self.send_json({"type": "user_transcript", "text": text})
         elif t == "agent_response":
@@ -226,6 +238,19 @@ class DeviceSession:
             cid = msg["conversation_initiation_metadata_event"]["conversation_id"]
             await self.send_json({"type": "session_started", "conversation_id": cid})
         # other event types (tool calls, corrections, VAD scores, ...) are ignored, as in the bridge
+
+    # ---- end of turn ----
+    def stop_silence(self):
+        if self.silence_task is not None:
+            self.silence_task.cancel()
+            self.silence_task = None
+
+    async def stream_end_silence(self):
+        """Feed real-time silence so the agent's turn detection can close the user's turn."""
+        deadline = time.monotonic() + END_SILENCE_SEC
+        while time.monotonic() < deadline and not self.turn_transcribed.is_set() and self.upstream is not None:
+            await self.send_upstream_audio(SILENCE_FRAME)
+            await asyncio.sleep(len(SILENCE_FRAME) / PCM_BYTES_PER_SEC)
 
     # ---- idle watchdog ----
     async def idle_watchdog(self):
@@ -251,16 +276,20 @@ class DeviceSession:
                     except (ValueError, AttributeError):
                         continue
                     if ctrl == "start":
+                        self.stop_silence()
+                        self.turn_transcribed.clear()
                         self.drop_queued_audio()   # the user is talking over the reply; the board already stopped it
                         self.last_activity = time.monotonic()
                         await self.open_upstream_or_report()   # open the session while the user talks
                     elif ctrl == "end" and self.upstream is not None:
-                        await self.send_upstream_audio(END_OF_TURN_SILENCE)
+                        self.stop_silence()
+                        self.silence_task = asyncio.create_task(self.stream_end_silence())
         except WebSocketDisconnect:
             pass
         finally:
             watchdog.cancel()
             pacer.cancel()
+            self.stop_silence()
             await self.close_upstream("device disconnected")
 
 

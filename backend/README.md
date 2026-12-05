@@ -37,7 +37,7 @@ it would use.
 |-----------|-------|---------|
 | board → backend | binary | mic audio, 16 kHz mono s16le PCM (e.g. 1024-byte chunks) |
 | board → backend | `{"type":"start"}` | button pressed, the user is speaking |
-| board → backend | `{"type":"end"}` | button pressed again; the backend sends 1 s of silence to close the turn, as the bridge does |
+| board → backend | `{"type":"end"}` | button pressed again; the backend streams real-time silence (up to `END_SILENCE_SEC`, 4 s) until the agent has transcribed the turn |
 | backend → board | binary | reply audio, 16 kHz mono s16le PCM, at most `SPEAKER_CHUNK` bytes per frame, sent at playback speed and at most `AUDIO_LEAD_MS` (0.5 s) ahead, so the board only needs a small buffer |
 | backend → board | `{"type":"interrupt"}` | the user barged in: stop the speaker and drop buffered audio |
 | backend → board | `{"type":"user_transcript"\|"agent_response","text":...}` | transcripts (optional for the board) |
