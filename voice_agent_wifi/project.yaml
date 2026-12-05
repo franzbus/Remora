@@ -124,6 +124,41 @@ code:
       }
     }
 
+    static const char* wifiStatusName(int st) {
+      switch (st) {
+        case WL_CONNECTED:      return "connected";
+        case WL_NO_SSID_AVAIL:  return "network_not_found";
+        case WL_CONNECT_FAILED: return "connect_failed(password?)";
+        case WL_DISCONNECTED:   return "disconnected";
+        case WL_IDLE_STATUS:    return "idle";
+        default:                return "other";
+      }
+    }
+
+    // While offline: list the 2.4 GHz networks the board can see, so a wrong name, a 5 GHz-only
+    // network or weak signal is obvious in `atech monitor`. scanNetworks() blocks ~2 s, which is
+    // fine here because nothing else is happening while there's no WiFi.
+    static void logWifiScan() {
+      WiFi.disconnect();                          // a scan fails (-2) while a connect attempt runs
+      int n = WiFi.scanNetworks();
+      for (int i = 0; i < n && i < 25; i++) {
+        String ssid = WiFi.SSID(i);
+        String safe;
+        for (size_t k = 0; k < ssid.length(); k++) {        // keep the JSON line valid
+          char c = ssid[k];
+          safe += (c == '"' || c == '\\' || (uint8_t)c < 0x20) ? '?' : c;
+        }
+        char v[160];
+        snprintf(v, sizeof(v), "\"%s ch=%d rssi=%d%s\"", safe.c_str(), WiFi.channel(i),
+                 (int)WiFi.RSSI(i), ssid == WIFI_SSID ? " <= WIFI_SSID" : "");
+        logEvent("scan", v);
+      }
+      char v[64];
+      snprintf(v, sizeof(v), "\"--- %d networks visible on 2.4 GHz ---\"", n);
+      logEvent("scan", v);
+      WiFi.scanDelete();
+    }
+
     static void setLed(uint8_t r, uint8_t g, uint8_t b) {
       static uint32_t last = 0xFFFFFFFF;
       uint32_t c = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
@@ -168,8 +203,14 @@ code:
     unsigned long now = millis();
 
     // --- keep WiFi up (non-blocking; auto-reconnect usually handles it) ---
+    static unsigned long lastScan = 0;
+    if (WiFi.status() != WL_CONNECTED && now - lastScan > 15000) {
+      lastScan = now;
+      logWifiScan();
+      lastWifiTry = 0;                            // retry right after the scan
+    }
     if (WiFi.status() != WL_CONNECTED && now - lastWifiTry > 10000) {
-      lastWifiTry = now;
+      lastWifiTry = millis();
       WiFi.begin(WIFI_SSID, WIFI_PASS);
     }
     ws.loop();
@@ -231,8 +272,8 @@ code:
     if (now - lastDiag > 5000) {
       lastDiag = now;
       char v[160];
-      snprintf(v, sizeof(v), "\"wifi=%d rssi=%d ws=%d ip=%s play_dropped=%u\"",
-               WiFi.status(), (int)WiFi.RSSI(), gWsUp ? 1 : 0,
+      snprintf(v, sizeof(v), "\"wifi=%s rssi=%d ws=%d ip=%s play_dropped=%u\"",
+               wifiStatusName(WiFi.status()), (int)WiFi.RSSI(), gWsUp ? 1 : 0,
                WiFi.localIP().toString().c_str(), (unsigned)gPlayDropped);
       logEvent("diag", v);
     }

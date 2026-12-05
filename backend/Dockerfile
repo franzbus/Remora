@@ -5,8 +5,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY app.py serve.py ./
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+# serve.py runs uvicorn; set TLS_SELF_SIGNED=true (and e.g. PORT=443) to serve wss:// directly.
+CMD ["python", "serve.py"]
