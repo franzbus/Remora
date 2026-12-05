@@ -1,0 +1,26 @@
+[
+  {
+    "photo_id": "mexico",
+    "location": "a beach in Puerto Vallarta, Mexico",
+    "date_taken": "around 2015",
+    "people": ["Maria (his wife)"],
+    "description": "A sunny beach vacation by the ocean, palm trees and blue water.",
+    "sentiment": "warm"
+  },
+  {
+    "photo_id": "wedding",
+    "location": "their wedding day outside a small country church",
+    "date_taken": "June 1968",
+    "people": ["Maria (his wife)"],
+    "description": "A black-and-white wedding photo on a bright summer day.",
+    "sentiment": "warm"
+  },
+  {
+    "photo_id": "garden",
+    "location": "the back garden of the family home",
+    "date_taken": "the 1980s",
+    "people": ["his children, Anna and Luca"],
+    "description": "Children playing by rose bushes on a spring afternoon.",
+    "sentiment": "warm"
+  }
+]
