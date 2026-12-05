@@ -47,7 +47,7 @@ it would use.
 | backend → board | `{"type":"interrupt"}` | the user barged in: stop the speaker and drop buffered audio |
 | backend → board | `{"type":"user_transcript"\|"agent_response","text":...}` | transcripts (optional for the board) |
 | backend → board | `{"type":"session_started"\|"session_ended"}` | ElevenLabs session lifecycle (e.g. for LED state) |
-| backend → board | `{"type":"tool_call","name":...,"parameters":{...}}` | the agent called a client tool (e.g. `switch_photo`); the backend has already answered the agent, so this is for the board to act on (future display) |
+| backend → board | `{"type":"tool_call","name":...,"parameters":{...}}` | the agent called a client tool, e.g. `switch_photo` `{"photo_id":...}`; the backend has already answered the agent, so this is for the board to act on (show that photo once it has a display) |
 | backend → board | `{"type":"error","detail":...}` | the agent couldn't be reached |
 
 The board should reconnect automatically if the WebSocket drops.
@@ -58,6 +58,29 @@ Set environment variables; see [`.env.example`](.env.example). `ELEVENLABS_API_K
 It already outputs `pcm_16000`, which the board plays directly. Set `REMORA_NETWORK_TOKEN` in any
 deployment that's reachable from the internet. Without it, anyone could use your ElevenLabs credits.
 
+## Memory
+With `DATABASE_URL` set, the backend remembers conversations in PostgreSQL ([`memory.py`](memory.py)).
+The agent is a reminiscence companion for a photo frame, so memory is kept per photo:
+
+- **Tables:** `boards` (one row per board, with a `user_id` for linking boards to users later,
+  and the photo currently on screen), `photos` (each board's catalog, with the notes learned about
+  each photo), and `conversations` (each transcript, recording which photo was on screen for every
+  line, plus a summary).
+- **Session start:** the photo on screen fills the agent's `{{location}}`, `{{people}}` and
+  `{{memory_notes}}`; the other photos fill `{{catalog}}`.
+- **`switch_photo`:** the backend records the new photo and answers the agent with its details and
+  notes, so the agent can talk about it right away.
+- **After the session:** a Nebius Token Factory model (`SUMMARY_MODEL`) writes a short summary and
+  lists *new* facts the person said, each with an exact quote. Facts whose quote isn't in the
+  person's words are dropped, and verified facts are appended to the photo's notes. The model
+  never rewrites notes, so it can't invent or distort what's remembered. The agent's own lines are
+  never stored as facts.
+- **Failures are non-fatal:** if the database is down, conversations still work, just without memory.
+  `/health` reports `"memory": "ok" | "disabled" | "unavailable" | "error"`.
+
+Boards don't have a display or photos yet. Until they do, `MOCK_CATALOG=true` gives every board
+without photos three sample photos from [`mock_catalog.json`](mock_catalog.json).
+
 ## Run locally
 ```bash
 cd backend
@@ -67,6 +90,15 @@ uvicorn app:app --port 8000
 
 # without a board: send a 16 kHz mono WAV question and save the spoken reply
 python3 test_client.py question.wav ws://localhost:8000/ws reply.wav
+
+# multi-turn mock board (one WAV per button press); hangs up at the end, which triggers the summary
+say -o t1.wav --file-format=WAVE --data-format=LEI16@16000 "That's us at the seaside in 1968"
+python3 mock_board.py --board remora-MOCK00000001 t1.wav t2.wav
+
+# memory against a throwaway local database
+docker run -d --name remora-pg -e POSTGRES_USER=remora -e POSTGRES_PASSWORD=localtest \
+  -e POSTGRES_DB=remora -p 55432:5432 postgres:16-alpine
+export DATABASE_URL=postgresql://remora:localtest@127.0.0.1:55432/remora MOCK_CATALOG=true TOKENFACTORY_API_KEY=...
 ```
 
 ## Docker

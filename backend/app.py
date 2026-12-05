@@ -23,25 +23,37 @@ They are headers rather than URL query parameters so the token doesn't end up in
     text {"type": "session_started", "conversation_id": ...}
     text {"type": "session_ended"}
     text {"type": "error", "detail": ...}   the ElevenLabs session could not be opened
+    text {"type": "tool_call", "name": ..., "parameters": {...}}
+                                  the agent called a client tool, e.g. switch_photo {"photo_id": ...}:
+                                  the backend has already answered the agent; the board acts on it
+                                  (shows that photo once it has a display)
 
 The board's WebSocket stays open. The ElevenLabs session behind it opens on demand (button press
 or first audio) and closes after IDLE_TIMEOUT seconds without activity, or when ElevenLabs ends
 it. The next button press opens a new one. Idle boards therefore don't use ElevenLabs
 conversation minutes or concurrency slots.
+
+With DATABASE_URL set, conversations are remembered (see memory.py): the photo on screen, its notes
+and the photo catalog are sent to the agent as dynamic variables, switch_photo is tracked, and each
+finished conversation is summarized into per-photo notes for the next one.
 """
 import asyncio
 import base64
+import datetime
 import hmac
 import json
 import logging
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
+
+import memory as memory_mod
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("remora")
@@ -88,7 +100,26 @@ GOODBYE_HINT = os.getenv(
 
 BOARD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-app = FastAPI()
+MEMORY = memory_mod.from_env()     # None: no DATABASE_URL, conversations aren't remembered
+memory_status = "disabled" if MEMORY is None else "starting"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global MEMORY, memory_status
+    if MEMORY is not None:
+        try:
+            await MEMORY.start()
+            memory_status = "ok"
+        except Exception as e:   # keep serving conversations, just without memory
+            log.error("memory: database unavailable, continuing without memory: %s", e)
+            MEMORY, memory_status = None, "unavailable"
+    yield
+    if MEMORY is not None:
+        await MEMORY.stop()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 async def get_signed_url() -> str:
@@ -124,6 +155,10 @@ class DeviceSession:
         self.silent_turns = 0     # consecutive "..." (timed-out silent) user turns
         self.close_task: asyncio.Task | None = None      # closes the session after the goodbye
         self.last_agent_audio = 0.0
+        self.ctx: memory_mod.BoardContext | None = None   # photos + current photo (memory enabled)
+        self.transcript: list[dict] = []
+        self.conversation_id: str | None = None
+        self.started_at = datetime.datetime.now(datetime.timezone.utc)
 
     # ---- sending to the board ----
     async def send_json(self, obj: dict):
@@ -160,14 +195,20 @@ class DeviceSession:
         async with self.upstream_lock:
             if self.upstream is not None:
                 return self.upstream
+            variables = dict(DYNAMIC_VARIABLES)
+            self.ctx = await self.load_context()
+            if self.ctx is not None:
+                variables.update(self.ctx.variables())
             url = await get_signed_url()
             self.upstream = await connect(url, max_size=2 ** 22, open_timeout=10)
             # user_id tags the conversation in ElevenLabs with this board, so conversations can
             # later be traced back to a board (and, once boards are linked to users, to a user).
             init = {"type": "conversation_initiation_client_data", "user_id": self.board_id}
-            if DYNAMIC_VARIABLES:
-                init["dynamic_variables"] = DYNAMIC_VARIABLES
+            if variables:
+                init["dynamic_variables"] = variables
             await self.upstream.send(json.dumps(init))
+            self.transcript, self.conversation_id = [], None
+            self.started_at = datetime.datetime.now(datetime.timezone.utc)
             self.last_interrupt_id = 0
             self.user_spoke = False
             self.silent_turns = 0
@@ -176,12 +217,26 @@ class DeviceSession:
             log.info("[%s] ElevenLabs session opened", self.board_id)
             return self.upstream
 
+    async def load_context(self) -> memory_mod.BoardContext | None:
+        if MEMORY is None:
+            return None
+        try:   # a slow or broken database must not block the conversation
+            ctx = await asyncio.wait_for(MEMORY.board_context(self.board_id), 3)
+            log.info("[%s] memory: %d photos, showing %s", self.board_id, len(ctx.photos), ctx.current)
+            return ctx
+        except Exception as e:
+            log.warning("[%s] memory: could not load context: %r", self.board_id, e)
+            return None
+
     async def close_upstream(self, reason: str):
         async with self.upstream_lock:
             up, reader = self.upstream, self.upstream_reader
             self.upstream, self.upstream_reader = None, None
+            transcript, self.transcript = self.transcript, []
         if up is None:
             return
+        if MEMORY is not None and self.ctx is not None and any(t["role"] == "user" for t in transcript):
+            MEMORY.save_conversation_later(self.ctx, self.conversation_id, self.started_at, transcript)
         for task in (self.silence_task, self.close_task):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
@@ -250,6 +305,8 @@ class DeviceSession:
             text = msg["user_transcription_event"]["user_transcript"]
             self.user_spoke = True
             self.silent_turns = self.silent_turns + 1 if text.strip() in ("", "...") else 0
+            if not self.silent_turns:
+                self.remember("user", text)
             log.info("[%s] You:   %s", self.board_id, text)
             await self.send_json({"type": "user_transcript", "text": text})
         elif t == "agent_response":
@@ -257,6 +314,7 @@ class DeviceSession:
             if SKIP_GREETING and not self.user_spoke:
                 return
             log.info("[%s] Agent: %s", self.board_id, text)
+            self.remember("agent", text)
             await self.send_json({"type": "agent_response", "text": text})
             if self.silent_turns >= SILENT_TURNS_TO_CLOSE and self.close_task is None:
                 self.close_task = asyncio.create_task(self._close_after_reply())
@@ -265,18 +323,38 @@ class DeviceSession:
                 # a contextual update (not spoken, not a user turn) steers the next silent turn.
                 await up.send(json.dumps({"type": "contextual_update", "text": GOODBYE_HINT}))
         elif t == "conversation_initiation_metadata":
-            cid = msg["conversation_initiation_metadata_event"]["conversation_id"]
+            cid = self.conversation_id = msg["conversation_initiation_metadata_event"]["conversation_id"]
             await self.send_json({"type": "session_started", "conversation_id": cid})
         elif t == "client_tool_call":
             call = msg["client_tool_call"]
             log.info("[%s] Tool:  %s %s", self.board_id, call.get("tool_name"), call.get("parameters"))
+            params = call.get("parameters") or {}
+            result, ok = CLIENT_TOOL_RESULT, True
+            if call.get("tool_name") == "switch_photo" and self.ctx is not None:
+                result, ok = await self.switch_photo(str(params.get("photo_id", "")))
             # answer at once so the agent doesn't stall for response_timeout_secs, and let the board
-            # know (it will act on e.g. switch_photo once it has a display)
+            # know (it shows the photo once it has a display)
             await up.send(json.dumps({"type": "client_tool_result", "tool_call_id": call["tool_call_id"],
-                                      "result": CLIENT_TOOL_RESULT, "is_error": False}))
-            await self.send_json({"type": "tool_call", "name": call.get("tool_name"),
-                                  "parameters": call.get("parameters", {})})
+                                      "result": result, "is_error": not ok}))
+            if ok:
+                await self.send_json({"type": "tool_call", "name": call.get("tool_name"), "parameters": params})
         # other event types (corrections, VAD scores, ...) are ignored, as in the bridge
+
+    # ---- memory ----
+    def remember(self, role: str, text: str):
+        if self.ctx is not None and text.strip():
+            self.transcript.append({"role": role, "text": text, "photo": self.ctx.current})
+
+    async def switch_photo(self, photo_id: str) -> tuple[str, bool]:
+        if photo_id not in self.ctx.photos:
+            return (f"There is no photo with id {photo_id!r}. Available ids: "
+                    f"{', '.join(self.ctx.photos)}.", False)
+        self.ctx.current = photo_id
+        try:
+            await MEMORY.set_current_photo(self.board_id, photo_id)
+        except Exception as e:
+            log.warning("[%s] memory: could not store the current photo: %r", self.board_id, e)
+        return self.ctx.describe(photo_id), True
 
     # ---- silence handling ----
     async def _open_mic_silence(self, up: ClientConnection):
@@ -369,4 +447,7 @@ async def device_ws(ws: WebSocket):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    mem = memory_status
+    if MEMORY is not None and not await MEMORY.healthy():
+        mem = "error"
+    return {"status": "ok", "memory": mem}

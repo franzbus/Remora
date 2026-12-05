@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py serve.py ./
+COPY app.py serve.py memory.py mock_catalog.json ./
 
 EXPOSE 8000
 
