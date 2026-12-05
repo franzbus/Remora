@@ -9,14 +9,22 @@ audio to the ElevenLabs agent.
 ```
 
 ## Configure
-Edit the network block at the top of `project.yaml` (don't commit real values):
+Network settings live in `config.h`, not in `project.yaml`. `config.h` is gitignored, so each
+person or board keeps their own:
 
-| Constant | Value |
-|----------|-------|
+```bash
+cd voice_agent_wifi
+cp config.example.h config.h     # then edit config.h
+```
+
+| Setting | Value |
+|---------|-------|
 | `WIFI_SSID`, `WIFI_PASS` | your 2.4 GHz network |
 | `BACKEND_HOST`, `BACKEND_PORT` | where the backend runs: your computer's LAN IP and `8000` for local testing, or your deployment's host and `443` |
 | `BACKEND_TLS` | `true` for a `wss://` deployment. The certificate is **not** verified (encrypted, but not authenticated) |
 | `DEVICE_TOKEN` | the backend's `DEVICE_TOKEN` |
+
+If `config.h` is missing, `atech build` stops with a message telling you to create it.
 
 ## Run
 ```bash

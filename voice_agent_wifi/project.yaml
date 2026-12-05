@@ -19,13 +19,13 @@ code:
     #include <WiFi.h>
     #include <WebSocketsClient.h>
 
-    // ---- network config: fill in before flashing, and don't commit real values ----
-    static const char*    WIFI_SSID    = "YOUR_WIFI_SSID";      // 2.4 GHz only (no 5 GHz on ESP32-S3)
-    static const char*    WIFI_PASS    = "YOUR_WIFI_PASSWORD";
-    static const char*    BACKEND_HOST = "192.168.1.10";        // backend host name or LAN IP
-    static const uint16_t BACKEND_PORT = 8000;                  // 443 for a TLS deployment
-    static const bool     BACKEND_TLS  = false;                 // true = wss:// (no certificate check)
-    static const char*    DEVICE_TOKEN = "YOUR_DEVICE_TOKEN";   // the backend's DEVICE_TOKEN
+    // ---- network config lives in config.h (gitignored); copy config.example.h to start ----
+    // The SDK generates this code into build/src/main.cpp, so ../../ is this project folder.
+    #if __has_include("../../config.h")
+    #include "../../config.h"
+    #else
+    #error "voice_agent_wifi: config.h missing. Run: cp config.example.h config.h, then fill it in"
+    #endif
 
     // ---- mic: capture task -> ring -> WebSocket (same scheme as voice_agent) ----
     static const int CHUNK_SAMPLES = 512;         // 1024 bytes per binary frame (~32 ms)
