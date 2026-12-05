@@ -37,6 +37,7 @@ python3 -u voice_agent_bridge.py          # start the bridge; click button, spea
 | `audio_play`  | Plays a WAV out the speaker (`speaker_play_pcm`), driven by `play_clip.py`. |
 | `echo`        | Records a clip on-device, waits 2 s, plays it back. |
 | `voice_agent` | Streams mic to USB and plays replies — the ElevenLabs voice-agent firmware. |
+| `voice_agent_wifi` | The same voice agent over WiFi + WebSocket via `backend/`, no computer needed. Needs WiFi creds + backend address. |
 
 ## Host tools
 | Script | Purpose |
@@ -59,4 +60,5 @@ See [`backend/README.md`](backend/README.md).
 
 ## Secrets
 `.env` holds your ElevenLabs API key and agent id and is **gitignored** — never commit it.
-`audio_cloud/project.yaml` ships with WiFi placeholders; put your 2.4 GHz creds in before flashing.
+`audio_cloud/project.yaml` and `voice_agent_wifi/project.yaml` ship with WiFi (and backend token) placeholders; put your
+real values in before flashing, and don't commit them.

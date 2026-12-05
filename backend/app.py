@@ -12,7 +12,8 @@ Device protocol (WebSocket at /ws, optionally ?token=<DEVICE_TOKEN>):
     text {"type": "end"}          button pressed again: the user finished speaking
 
   backend -> board
-    binary frame                  reply audio, 16 kHz mono 16-bit PCM, at most SPEAKER_CHUNK bytes
+    binary frame                  reply audio, 16 kHz mono 16-bit PCM, at most SPEAKER_CHUNK bytes,
+                                  sent at playback speed, at most AUDIO_LEAD_MS ahead
     text {"type": "interrupt"}    user barged in: stop the speaker and drop queued audio
     text {"type": "user_transcript", "text": ...}
     text {"type": "agent_response",  "text": ...}
@@ -49,6 +50,10 @@ DEVICE_TOKEN = os.getenv("DEVICE_TOKEN", "")              # if set, boards must 
 IDLE_TIMEOUT = float(os.getenv("IDLE_TIMEOUT", "60"))     # seconds before closing an idle EL session
 SKIP_GREETING = os.getenv("SKIP_GREETING", "true").lower() == "true"
 SPEAKER_CHUNK = int(os.getenv("SPEAKER_CHUNK", "1024"))   # bytes per frame to the board (~32 ms)
+# Reply audio is sent at playback speed, at most this far ahead of what the board has played.
+# The board buffers ~2 s, so keep this well below that. It replaces the bridge's per-chunk ack.
+AUDIO_LEAD = float(os.getenv("AUDIO_LEAD_MS", "500")) / 1000
+PCM_BYTES_PER_SEC = 16000 * 2
 
 # Same end-of-turn trick as voice_agent_bridge.py: 1 s of silence lets the agent's VAD close the turn.
 END_OF_TURN_SILENCE = b"\x00\x00" * 16000
@@ -81,16 +86,39 @@ class DeviceSession:
         self.last_activity = time.monotonic()
         self.last_interrupt_id = 0
         self.user_spoke = False   # becomes True after the first user transcript in a session
+        self.audio_q: asyncio.Queue[bytes] = asyncio.Queue()   # reply audio waiting to be paced out
+        self.play_until = 0.0     # monotonic time at which the board finishes what we've sent
+        self.audio_gen = 0        # bumped on every interruption
 
     # ---- sending to the board ----
     async def send_json(self, obj: dict):
         async with self.send_lock:
             await self.ws.send_text(json.dumps(obj))
 
-    async def send_audio(self, pcm: bytes):
-        async with self.send_lock:
+    def drop_queued_audio(self):
+        """Barge-in: forget reply audio that hasn't been sent to the board yet."""
+        while not self.audio_q.empty():
+            self.audio_q.get_nowait()
+        self.audio_gen += 1       # makes the pacer abandon the buffer it is sending
+        self.play_until = 0.0
+
+    async def audio_pacer(self):
+        """Send queued reply audio at playback speed (like the bridge's _play_loop + acks)."""
+        while True:
+            pcm = await self.audio_q.get()
+            gen = self.audio_gen
             for i in range(0, len(pcm), SPEAKER_CHUNK):
-                await self.ws.send_bytes(pcm[i:i + SPEAKER_CHUNK])
+                now = time.monotonic()
+                ahead = self.play_until - now
+                if ahead > AUDIO_LEAD:
+                    await asyncio.sleep(ahead - AUDIO_LEAD)
+                if gen != self.audio_gen:
+                    break         # interrupted
+                chunk = pcm[i:i + SPEAKER_CHUNK]
+                async with self.send_lock:
+                    await self.ws.send_bytes(chunk)
+                self.play_until = max(self.play_until, time.monotonic()) + len(chunk) / PCM_BYTES_PER_SEC
+                self.last_activity = time.monotonic()
 
     # ---- ElevenLabs session lifecycle ----
     async def ensure_upstream(self) -> ClientConnection:
@@ -167,9 +195,10 @@ class DeviceSession:
             if SKIP_GREETING and not self.user_spoke:
                 return   # the agent's first_message would talk over the user's question
             self.last_activity = time.monotonic()
-            await self.send_audio(base64.b64decode(ev["audio_base_64"]))
+            self.audio_q.put_nowait(base64.b64decode(ev["audio_base_64"]))
         elif t == "interruption":
             self.last_interrupt_id = int(msg["interruption_event"]["event_id"])
+            self.drop_queued_audio()
             await self.send_json({"type": "interrupt"})
         elif t == "user_transcript":
             text = msg["user_transcription_event"]["user_transcript"]
@@ -197,6 +226,7 @@ class DeviceSession:
     # ---- board -> ElevenLabs ----
     async def run(self):
         watchdog = asyncio.create_task(self.idle_watchdog())
+        pacer = asyncio.create_task(self.audio_pacer())
         try:
             while True:
                 msg = await self.ws.receive()
@@ -210,6 +240,7 @@ class DeviceSession:
                     except (ValueError, AttributeError):
                         continue
                     if ctrl == "start":
+                        self.drop_queued_audio()   # the user is talking over the reply; the board already stopped it
                         self.last_activity = time.monotonic()
                         await self.open_upstream_or_report()   # open the session while the user talks
                     elif ctrl == "end" and self.upstream is not None:
@@ -218,6 +249,7 @@ class DeviceSession:
             pass
         finally:
             watchdog.cancel()
+            pacer.cancel()
             await self.close_upstream("device disconnected")
 
 
