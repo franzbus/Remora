@@ -1,0 +1,62 @@
+name: mic_stream
+board: 14port
+modules:
+  - {id: microphone, instance: mic,     ports: [1, 2]}
+  - {id: neopixel,   instance: led,     port: 4}
+  - {id: speaker,    instance: speaker, ports: [9, 10]}
+code:
+  globals: |
+    // Hands-free: stream the mic to USB CONTINUOUSLY (no button). The Mac feeds it
+    // to ElevenLabs, whose VAD decides when the user starts/stops talking. Replies
+    // come back via the built-in speaker_play_pcm action.
+    static const int CHUNK_SAMPLES = 512;
+    static const int CHUNKS_PER_LOOP = 8;
+
+    static const int RING = 16384;
+    static volatile int16_t gRing[RING];
+    static volatile uint32_t gHead = 0, gTail = 0;
+
+    static void onMic(const int16_t* samples, int count, void* ctx) {
+      for (int i = 0; i < count; i++) {
+        uint32_t nxt = (gHead + 1) % RING;
+        if (nxt == gTail) return;              // ring full: drop
+        gRing[gHead] = samples[i];
+        gHead = nxt;
+      }
+    }
+
+    static const char B64[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static int b64encode(const uint8_t* data, int len, char* out) {
+      int o = 0;
+      for (int i = 0; i < len; i += 3) {
+        int n = data[i] << 16;
+        if (i + 1 < len) n |= data[i + 1] << 8;
+        if (i + 2 < len) n |= data[i + 2];
+        out[o++] = B64[(n >> 18) & 63];
+        out[o++] = B64[(n >> 12) & 63];
+        out[o++] = (i + 1 < len) ? B64[(n >> 6) & 63] : '=';
+        out[o++] = (i + 2 < len) ? B64[n & 63] : '=';
+      }
+      out[o] = '\0';
+      return o;
+    }
+  setup: |
+    speaker.setVolume(0.9f);
+    mic.onAudio(onMic, nullptr);     // capture starts immediately and never stops
+    led.setAll(0, 10, 0);            // green = listening
+    led.show();
+  loop: |
+    static int16_t chunkBuf[512];
+    static char b64[1500];
+    static char payload[2000];
+
+    for (int c = 0; c < CHUNKS_PER_LOOP; c++) {
+      uint32_t avail = (gHead - gTail + RING) % RING;
+      if (avail < (uint32_t)CHUNK_SAMPLES) break;
+      for (int i = 0; i < CHUNK_SAMPLES; i++) { chunkBuf[i] = gRing[gTail]; gTail = (gTail + 1) % RING; }
+      b64encode((const uint8_t*)chunkBuf, CHUNK_SAMPLES * 2, b64);
+      snprintf(payload, sizeof(payload),
+        "{\"type\":\"event\",\"payload\":{\"event_type\":\"log\",\"key\":\"mic\",\"value\":\"%s\"}}", b64);
+      Serial.println(payload);
+    }

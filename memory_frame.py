@@ -93,6 +93,7 @@ class BoardAudioInterface(AudioInterface):
         self.board = board
         self.input_callback = None
         self.outq = queue.Queue()
+        self.speaking = threading.Event()   # set while the agent is talking (echo gate)
         self._stop = False
 
     def start(self, input_callback):
@@ -100,22 +101,26 @@ class BoardAudioInterface(AudioInterface):
         threading.Thread(target=self._play_loop, daemon=True).start()
 
     def _play_loop(self):
-        speaking = False
+        GUARD = 0.5                 # keep the echo gate closed this long after audio stops
+        last_audio = 0.0
+        active = False
         while not self._stop:
             try:
-                audio = self.outq.get(timeout=0.3)
+                audio = self.outq.get(timeout=0.1)
+                if audio is None:
+                    break
+                if not active:
+                    active = True
+                    self.speaking.set()
+                    self.board.send("neopixel_fill", json.dumps({"r": 0, "g": 0, "b": 40}))  # blue
+                for i in range(0, len(audio), SPK_CHUNK):     # ack-paced = clean audio
+                    self.board.send("speaker_play_pcm", base64.b64encode(audio[i:i + SPK_CHUNK]).decode())
+                last_audio = time.time()
             except queue.Empty:
-                if speaking:
-                    speaking = False
-                    self.board.send("neopixel_fill", json.dumps({"r": 0, "g": 10, "b": 0}))
-                continue
-            if audio is None:
-                break
-            if not speaking:
-                speaking = True
-                self.board.send("neopixel_fill", json.dumps({"r": 0, "g": 0, "b": 40}))
-            for i in range(0, len(audio), SPK_CHUNK):     # ack-paced = clean audio
-                self.board.send("speaker_play_pcm", base64.b64encode(audio[i:i + SPK_CHUNK]).decode())
+                if active and (time.time() - last_audio) > GUARD:
+                    active = False
+                    self.speaking.clear()
+                    self.board.send("neopixel_fill", json.dumps({"r": 0, "g": 10, "b": 0}))  # green
 
     def output(self, audio):
         self.outq.put(audio)
@@ -191,7 +196,9 @@ def main():
 
     def on_mic(pcm):
         if ai.input_callback:
-            ai.input_callback(pcm)
+            # echo gate: feed silence (not the mic) while the agent is speaking, so
+            # the device never hears its own voice. ElevenLabs' VAD handles turns.
+            ai.input_callback(b"\x00" * len(pcm) if ai.speaking.is_set() else pcm)
 
     def on_q(v):
         if v == "start":
@@ -223,7 +230,7 @@ def main():
     )
     try:
         conv.start_session()
-        print("[frame] live. On the device: click the button, speak, click again. (Ctrl-C to end & save)\n")
+        print("[frame] live & hands-free. Just talk — it detects when you start and stop. (Ctrl-C to end & save)\n")
         conv.wait_for_session_end()
         print("[frame] session ended by server.")
     except KeyboardInterrupt:
