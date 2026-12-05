@@ -1,0 +1,10 @@
+name: audio_play
+board: 14port
+modules:
+  - {id: speaker, instance: speaker, ports: [9, 10]}
+code:
+  setup: |
+    speaker.setVolume(0.7f);   // a bit louder for playback
+  loop: |
+    // Nothing to do here. Playback is driven from the laptop by sending the
+    // `speaker_play_pcm` action (base64 16 kHz mono PCM) one chunk at a time.

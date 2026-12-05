@@ -1,0 +1,220 @@
+name: audio_cloud
+board: 14port
+libraries:
+  - knolleary/PubSubClient@^2.8
+modules:
+  - {id: microphone, instance: microphone, ports: [1, 2]}
+  - {id: neopixel,   instance: neopixel,   port: 4}
+  - {id: button,     instance: button,     port: 5}
+code:
+  globals: |
+    #include <WiFi.h>
+    #include <PubSubClient.h>
+
+    // ---- network / cloud config ----
+    static const char* WIFI_SSID = "YOUR_WIFI_SSID";       // 2.4 GHz only (ESP32-S3 has no 5 GHz)
+    static const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+    static const char* MQTT_HOST = "broker.hivemq.com";   // public cloud broker, no account
+    static const uint16_t MQTT_PORT = 1883;
+    static const char* TOPIC     = "atech/6e5919e7/audio"; // unique topic for this build
+
+    // ---- behaviour config ----
+    static const int CHUNK_SAMPLES = 512;         // 1024 bytes -> ~1368 base64 chars
+    static const int CHUNKS_PER_LOOP = 6;         // how many chunks to push per loop
+
+    // Live-stream ring buffer. Single producer (the mic capture task on core 0),
+    // single consumer (loop() on core 1). This is what removes the length limit:
+    // samples are published as they arrive, never stored whole on the board, so a
+    // recording can run as long as you like.
+    static const int RING = 16384;                // ~1 s of 16 kHz audio of slack
+    static volatile int16_t gRing[RING];
+    static volatile uint32_t gHead = 0, gTail = 0;
+    static volatile bool gStreaming = false;
+    static volatile uint32_t gDropped = 0;
+
+    // Runs on the mic capture task: copy samples into the ring and return fast.
+    // Never block or touch other modules from here.
+    static void onMic(const int16_t* samples, int count, void* ctx) {
+      if (!gStreaming) return;
+      for (int i = 0; i < count; i++) {
+        uint32_t nxt = (gHead + 1) % RING;
+        if (nxt == gTail) { gDropped++; return; }   // ring full: drop
+        gRing[gHead] = samples[i];
+        gHead = nxt;
+      }
+    }
+
+    static WiFiClient   espClient;
+    static PubSubClient mqtt(espClient);
+
+    // Minimal base64 encoder: writes the encoding of `len` bytes into out (NUL-terminated).
+    static const char B64[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static int b64encode(const uint8_t* data, int len, char* out) {
+      int o = 0;
+      for (int i = 0; i < len; i += 3) {
+        int n = data[i] << 16;
+        if (i + 1 < len) n |= data[i + 1] << 8;
+        if (i + 2 < len) n |= data[i + 2];
+        out[o++] = B64[(n >> 18) & 63];
+        out[o++] = B64[(n >> 12) & 63];
+        out[o++] = (i + 1 < len) ? B64[(n >> 6) & 63] : '=';
+        out[o++] = (i + 2 < len) ? B64[n & 63] : '=';
+      }
+      out[o] = '\0';
+      return o;
+    }
+
+    static void ensureMqtt() {
+      if (WiFi.status() != WL_CONNECTED || mqtt.connected()) return;
+      char cid[40];
+      snprintf(cid, sizeof(cid), "atech-6e5919e7-%06X",
+               (uint32_t)(ESP.getEfuseMac() & 0xFFFFFF));
+      mqtt.connect(cid);
+    }
+
+    static void pub(const char* s) {
+      if (mqtt.connected()) mqtt.publish(TOPIC, s);
+      // echo the size to USB serial so `atech monitor` shows what we sent
+      Serial.printf(
+        "{\"type\":\"event\",\"payload\":{\"event_type\":\"log\",\"key\":\"mqtt_tx\",\"value\":%d}}\n",
+        (int)strlen(s));
+    }
+  setup: |
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    // one-shot scan: list the 2.4 GHz networks the board can actually see
+    int nfound = WiFi.scanNetworks();
+    for (int i = 0; i < nfound && i < 20; i++) {
+      char line[180];
+      snprintf(line, sizeof(line),
+        "{\"type\":\"event\",\"payload\":{\"event_type\":\"log\",\"key\":\"scan\","
+        "\"value\":\"%s ch=%d rssi=%d\"}}",
+        WiFi.SSID(i).c_str(), WiFi.channel(i), (int)WiFi.RSSI(i));
+      Serial.println(line);
+    }
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    mqtt.setServer(MQTT_HOST, MQTT_PORT);
+    mqtt.setBufferSize(2048);           // room for a base64 audio chunk per message
+    neopixel.clear();
+    neopixel.show();
+    microphone.onAudio(onMic, nullptr);   // deliver captured samples to onMic
+  loop: |
+    static int state = 0;               // 0 idle, 1 streaming, 2 flushing
+    static unsigned long lastBeat = 0;
+    static unsigned long lastWifiTry = 0;
+    static int clipId = 0;
+    static uint32_t seq = 0;
+    static int16_t chunkBuf[512];
+    static char b64[1500];
+    static char payload[2000];
+
+    unsigned long now = millis();
+
+    // --- keep WiFi + MQTT up (non-blocking) ---
+    static unsigned long lastScan = 0;
+    if (WiFi.status() != WL_CONNECTED && now - lastWifiTry > 3000) {
+      lastWifiTry = now;
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+    // while disconnected, periodically report the 2.4 GHz networks in range
+    if (WiFi.status() != WL_CONNECTED && now - lastScan > 12000) {
+      lastScan = now;
+      int nfound = WiFi.scanNetworks();
+      for (int i = 0; i < nfound && i < 20; i++) {
+        snprintf(payload, sizeof(payload),
+          "{\"type\":\"event\",\"payload\":{\"event_type\":\"log\",\"key\":\"scan\","
+          "\"value\":\"%s ch=%d rssi=%d\"}}",
+          WiFi.SSID(i).c_str(), WiFi.channel(i), (int)WiFi.RSSI(i));
+        Serial.println(payload);
+      }
+      snprintf(payload, sizeof(payload),
+        "{\"type\":\"event\",\"payload\":{\"event_type\":\"log\",\"key\":\"scan\","
+        "\"value\":\"--- %d networks visible ---\"}}", nfound);
+      Serial.println(payload);
+    }
+    ensureMqtt();
+    mqtt.loop();
+
+    // --- live mic level for the dashboard meter (no serial echo, ~7/sec) ---
+    static unsigned long lastLevel = 0;
+    if (mqtt.connected() && now - lastLevel > 150) {
+      lastLevel = now;
+      snprintf(payload, sizeof(payload),
+        "{\"ev\":\"level\",\"v\":%d,\"state\":%d}", (int)microphone.getSoundLevel(), state);
+      mqtt.publish(TOPIC, payload);
+    }
+
+    // --- heartbeat so you see cloud traffic even before any sound ---
+    if (now - lastBeat > 4000) {
+      lastBeat = now;
+      // diagnostic over USB serial: WiFi status, RSSI, MQTT state, IP
+      snprintf(payload, sizeof(payload),
+        "{\"type\":\"event\",\"payload\":{\"event_type\":\"log\",\"key\":\"diag\","
+        "\"value\":\"wifi=%d rssi=%d mqtt=%d ip=%s\"}}",
+        WiFi.status(), (int)WiFi.RSSI(), mqtt.state(),
+        WiFi.localIP().toString().c_str());
+      Serial.println(payload);
+      snprintf(payload, sizeof(payload),
+        "{\"ev\":\"heartbeat\",\"wifi\":%d,\"rssi\":%d,\"state\":%d}",
+        WiFi.status() == WL_CONNECTED ? 1 : 0, (int)WiFi.RSSI(), state);
+      pub(payload);
+      if (state == 0) {                 // idle LED: green = cloud ready, red = not
+        if (mqtt.connected()) neopixel.setAll(0, 12, 0);
+        else                  neopixel.setAll(12, 0, 0);
+        neopixel.show();
+      }
+    }
+
+    // --- button: click to START, click again to STOP (no time limit) ---
+    if (mqtt.connected() && button.wasPressed()) {
+      if (state == 0) {
+        clipId++; seq = 0; gDropped = 0;
+        gHead = gTail = 0;              // reset the ring
+        gStreaming = true;             // begin capturing samples into the ring
+        snprintf(payload, sizeof(payload),
+          "{\"ev\":\"audio_start\",\"id\":%d,\"rate\":16000,\"bits\":16}", clipId);
+        pub(payload);
+        neopixel.setAll(40, 0, 0);     // recording = red
+        neopixel.show();
+        state = 1;
+      } else if (state == 1) {
+        gStreaming = false;            // stop capturing; flush whatever is left
+        neopixel.setAll(0, 0, 40);     // finishing = blue
+        neopixel.show();
+        state = 2;
+      }
+      // state 2 (still flushing): ignore the press
+    }
+
+    // --- drain the ring to the cloud, as chunks fill (states 1 and 2) ---
+    if (state == 1 || state == 2) {
+      for (int c = 0; c < CHUNKS_PER_LOOP; c++) {
+        uint32_t avail = (gHead - gTail + RING) % RING;
+        bool full = avail >= (uint32_t)CHUNK_SAMPLES;
+        bool flushPartial = (state == 2) && avail > 0;   // send the tail on stop
+        if (!full && !flushPartial) break;
+        int n = full ? CHUNK_SAMPLES : (int)avail;
+        for (int i = 0; i < n; i++) {
+          chunkBuf[i] = gRing[gTail];
+          gTail = (gTail + 1) % RING;
+        }
+        b64encode((const uint8_t*)chunkBuf, n * 2, b64);
+        snprintf(payload, sizeof(payload),
+          "{\"ev\":\"audio_chunk\",\"id\":%d,\"seq\":%u,\"n\":%d,\"b64\":\"%s\"}",
+          clipId, seq, n, b64);
+        if (mqtt.connected()) mqtt.publish(TOPIC, payload);
+        mqtt.loop();
+        seq++;
+      }
+      // finished flushing everything -> end the clip
+      if (state == 2 && ((gHead - gTail + RING) % RING) == 0) {
+        snprintf(payload, sizeof(payload),
+          "{\"ev\":\"audio_end\",\"id\":%d,\"chunks\":%u,\"dropped\":%u}",
+          clipId, seq, (unsigned)gDropped);
+        pub(payload);
+        neopixel.setAll(0, 30, 0);     // done = green
+        neopixel.show();
+        state = 0;
+      }
+    }

@@ -1,0 +1,56 @@
+name: echo
+board: 14port
+modules:
+  - {id: microphone, instance: mic,     ports: [1, 2]}
+  - {id: neopixel,   instance: led,     port: 4}
+  - {id: button,     instance: button,  port: 5}
+  - {id: speaker,    instance: speaker, ports: [9, 10]}
+code:
+  globals: |
+    // On-device echo: click to record, click again (or at the 3 s mic-buffer cap)
+    // to stop; wait 2 s; then play the recording back on the speaker.
+    static const unsigned long MAX_REC_MS = 3000;   // mic heap buffer caps at ~3 s
+    static const unsigned long WAIT_MS    = 2000;   // pause before playback
+  setup: |
+    speaker.setVolume(1.0f);     // loud playback
+    led.setAll(0, 10, 0);        // idle = dim green (ready)
+    led.show();
+  loop: |
+    static int state = 0;        // 0 idle, 1 recording, 2 waiting-to-play
+    static unsigned long tRecStart = 0, tStop = 0;
+    static const int16_t* rec = nullptr;
+    static int recLen = 0;
+
+    unsigned long now = millis();
+
+    if (state == 0) {
+      // idle: a click starts recording
+      if (button.wasPressed()) {
+        mic.startRecording();
+        tRecStart = now;
+        led.setAll(40, 0, 0);    // red = recording
+        led.show();
+        state = 1;
+      }
+    } else if (state == 1) {
+      // stop on a second click, at the time cap, or if the buffer filled
+      if (button.wasPressed() || (now - tRecStart >= MAX_REC_MS) || !mic.isRecording()) {
+        mic.stopRecording();
+        rec = mic.getRecording();
+        recLen = mic.getRecordingLength();
+        tStop = now;
+        led.setAll(12, 8, 0);    // amber = waiting 2 s
+        led.show();
+        state = 2;
+      }
+    } else if (state == 2) {
+      // after the pause, play the clip back (writeSamples blocks until done)
+      if (now - tStop >= WAIT_MS) {
+        led.setAll(0, 0, 40);    // blue = playing
+        led.show();
+        if (rec && recLen > 0) speaker.writeSamples(rec, recLen);
+        led.setAll(0, 10, 0);    // back to idle green
+        led.show();
+        state = 0;
+      }
+    }

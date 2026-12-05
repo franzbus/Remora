@@ -1,0 +1,6 @@
+atech
+elevenlabs
+pyserial
+paho-mqtt
+vosk
+websockets
