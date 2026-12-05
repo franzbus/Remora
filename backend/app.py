@@ -65,11 +65,26 @@ SPEAKER_CHUNK = int(os.getenv("SPEAKER_CHUNK", "1024"))   # bytes per frame to t
 AUDIO_LEAD = float(os.getenv("AUDIO_LEAD_MS", "500")) / 1000
 PCM_BYTES_PER_SEC = 16000 * 2
 
-# After the board's "end", stream silence in real time until the agent has transcribed the turn
-# (or END_SILENCE_SEC passes). Real-time turn detection (e.g. turn_v3 / scribe live) only closes a
-# turn while audio keeps arriving; a burst of silence followed by nothing never ends the turn.
-END_SILENCE_SEC = float(os.getenv("END_SILENCE_SEC", "4"))
+# Open-mic emulation: while a session is open and the board isn't streaming the mic, send real-time
+# silence. The agent's turn detection, turn_timeout check-ins and silence_end_call_timeout only run
+# while audio keeps arriving, like from an always-on microphone; push-to-talk would otherwise starve
+# them (turns never close, check-ins never happen).
 SILENCE_FRAME = b"\x00\x00" * 512          # 32 ms
+# ElevenLabs reports a timed-out silent turn as a user transcript of "...". After this many silent
+# turns in a row, the backend closes the session once the agent's reply (its goodbye) has played.
+SILENT_TURNS_TO_CLOSE = int(os.getenv("SILENT_TURNS_TO_CLOSE", "2"))
+# Answer for client tools the board can't run yet (e.g. switch_photo before it has a display).
+# The call is still forwarded to the board as {"type": "tool_call", ...}.
+CLIENT_TOOL_RESULT = os.getenv(
+    "CLIENT_TOOL_RESULT",
+    "This device can't do that yet (it has no display). Continue the conversation without mentioning it.",
+)
+# Sent to the agent (unspoken) after its check-in, so the next silent turn gets a goodbye.
+GOODBYE_HINT = os.getenv(
+    "GOODBYE_HINT",
+    "The user has not answered your check-in. If the next user message is just \"...\" again, do not "
+    "ask anything: say a brief, warm goodbye that refers back to what you talked about, then end the call.",
+)
 
 BOARD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -104,8 +119,11 @@ class DeviceSession:
         self.audio_q: asyncio.Queue[bytes] = asyncio.Queue()   # reply audio waiting to be paced out
         self.play_until = 0.0     # monotonic time at which the board finishes what we've sent
         self.audio_gen = 0        # bumped on every interruption
-        self.silence_task: asyncio.Task | None = None
-        self.turn_transcribed = asyncio.Event()   # set when the agent transcribes the user's turn
+        self.recording = False    # board is streaming the mic (between its "start" and "end")
+        self.silence_task: asyncio.Task | None = None    # open-mic silence while not recording
+        self.silent_turns = 0     # consecutive "..." (timed-out silent) user turns
+        self.close_task: asyncio.Task | None = None      # closes the session after the goodbye
+        self.last_agent_audio = 0.0
 
     # ---- sending to the board ----
     async def send_json(self, obj: dict):
@@ -152,7 +170,9 @@ class DeviceSession:
             await self.upstream.send(json.dumps(init))
             self.last_interrupt_id = 0
             self.user_spoke = False
+            self.silent_turns = 0
             self.upstream_reader = asyncio.create_task(self._read_upstream(self.upstream))
+            self.silence_task = asyncio.create_task(self._open_mic_silence(self.upstream))
             log.info("[%s] ElevenLabs session opened", self.board_id)
             return self.upstream
 
@@ -162,6 +182,10 @@ class DeviceSession:
             self.upstream, self.upstream_reader = None, None
         if up is None:
             return
+        for task in (self.silence_task, self.close_task):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+        self.silence_task = self.close_task = None
         if reader is not None and reader is not asyncio.current_task():
             reader.cancel()
         try:
@@ -216,7 +240,7 @@ class DeviceSession:
                 return   # belongs to a reply the user already interrupted
             if SKIP_GREETING and not self.user_spoke:
                 return   # the agent's first_message would talk over the user's question
-            self.last_activity = time.monotonic()
+            self.last_activity = self.last_agent_audio = time.monotonic()
             self.audio_q.put_nowait(base64.b64decode(ev["audio_base_64"]))
         elif t == "interruption":
             self.last_interrupt_id = int(msg["interruption_event"]["event_id"])
@@ -225,7 +249,7 @@ class DeviceSession:
         elif t == "user_transcript":
             text = msg["user_transcription_event"]["user_transcript"]
             self.user_spoke = True
-            self.turn_transcribed.set()
+            self.silent_turns = self.silent_turns + 1 if text.strip() in ("", "...") else 0
             log.info("[%s] You:   %s", self.board_id, text)
             await self.send_json({"type": "user_transcript", "text": text})
         elif t == "agent_response":
@@ -234,23 +258,50 @@ class DeviceSession:
                 return
             log.info("[%s] Agent: %s", self.board_id, text)
             await self.send_json({"type": "agent_response", "text": text})
+            if self.silent_turns >= SILENT_TURNS_TO_CLOSE and self.close_task is None:
+                self.close_task = asyncio.create_task(self._close_after_reply())
+            elif 0 < self.silent_turns == SILENT_TURNS_TO_CLOSE - 1:
+                # The prompt alone doesn't reliably stop the agent asking yet another question;
+                # a contextual update (not spoken, not a user turn) steers the next silent turn.
+                await up.send(json.dumps({"type": "contextual_update", "text": GOODBYE_HINT}))
         elif t == "conversation_initiation_metadata":
             cid = msg["conversation_initiation_metadata_event"]["conversation_id"]
             await self.send_json({"type": "session_started", "conversation_id": cid})
-        # other event types (tool calls, corrections, VAD scores, ...) are ignored, as in the bridge
+        elif t == "client_tool_call":
+            call = msg["client_tool_call"]
+            log.info("[%s] Tool:  %s %s", self.board_id, call.get("tool_name"), call.get("parameters"))
+            # answer at once so the agent doesn't stall for response_timeout_secs, and let the board
+            # know (it will act on e.g. switch_photo once it has a display)
+            await up.send(json.dumps({"type": "client_tool_result", "tool_call_id": call["tool_call_id"],
+                                      "result": CLIENT_TOOL_RESULT, "is_error": False}))
+            await self.send_json({"type": "tool_call", "name": call.get("tool_name"),
+                                  "parameters": call.get("parameters", {})})
+        # other event types (corrections, VAD scores, ...) are ignored, as in the bridge
 
-    # ---- end of turn ----
-    def stop_silence(self):
-        if self.silence_task is not None:
-            self.silence_task.cancel()
-            self.silence_task = None
+    # ---- silence handling ----
+    async def _open_mic_silence(self, up: ClientConnection):
+        """Send real-time silence whenever the board isn't streaming the mic (see SILENCE_FRAME)."""
+        frame = json.dumps({"user_audio_chunk": base64.b64encode(SILENCE_FRAME).decode()})
+        interval = len(SILENCE_FRAME) / PCM_BYTES_PER_SEC
+        next_t = time.monotonic()
+        try:
+            while self.upstream is up:
+                if not self.recording:
+                    await up.send(frame)      # deliberately doesn't count as activity
+                next_t += interval
+                await asyncio.sleep(max(0.0, next_t - time.monotonic()))
+        except ConnectionClosed:
+            pass
 
-    async def stream_end_silence(self):
-        """Feed real-time silence so the agent's turn detection can close the user's turn."""
-        deadline = time.monotonic() + END_SILENCE_SEC
-        while time.monotonic() < deadline and not self.turn_transcribed.is_set() and self.upstream is not None:
-            await self.send_upstream_audio(SILENCE_FRAME)
-            await asyncio.sleep(len(SILENCE_FRAME) / PCM_BYTES_PER_SEC)
+    async def _close_after_reply(self):
+        """After repeated silent turns: let the agent's goodbye finish playing, then close."""
+        while True:
+            await asyncio.sleep(0.5)
+            now = time.monotonic()
+            if self.audio_q.empty() and now > self.play_until + 1.0 and now - self.last_agent_audio > 2.0:
+                break
+        self.close_task = None
+        await self.close_upstream(f"{self.silent_turns} silent turns: closed after the goodbye")
 
     # ---- idle watchdog ----
     async def idle_watchdog(self):
@@ -276,20 +327,21 @@ class DeviceSession:
                     except (ValueError, AttributeError):
                         continue
                     if ctrl == "start":
-                        self.stop_silence()
-                        self.turn_transcribed.clear()
+                        self.recording = True
+                        self.silent_turns = 0
+                        if self.close_task is not None:   # the user answered after all
+                            self.close_task.cancel()
+                            self.close_task = None
                         self.drop_queued_audio()   # the user is talking over the reply; the board already stopped it
                         self.last_activity = time.monotonic()
                         await self.open_upstream_or_report()   # open the session while the user talks
-                    elif ctrl == "end" and self.upstream is not None:
-                        self.stop_silence()
-                        self.silence_task = asyncio.create_task(self.stream_end_silence())
+                    elif ctrl == "end":
+                        self.recording = False    # open-mic silence resumes, which closes the turn
         except WebSocketDisconnect:
             pass
         finally:
             watchdog.cancel()
             pacer.cancel()
-            self.stop_silence()
             await self.close_upstream("device disconnected")
 
 
