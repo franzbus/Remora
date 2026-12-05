@@ -65,12 +65,29 @@ code:
       }
     }
 
+    // Jitter buffer: start playing only once PREBUFFER samples are queued (or PREBUFFER_WAIT_MS
+    // after the first sample, for very short replies), and re-buffer after running dry. Without it,
+    // the first chunks play as they trickle in over WiFi and the start of a reply stutters.
+    static const uint32_t PREBUFFER = 4800;            // 300 ms at 16 kHz
+    static const uint32_t PREBUFFER_WAIT_MS = 400;
+
     static void playTask(void*) {
       static int16_t buf[256];
+      bool primed = false;
+      uint32_t waitingSince = 0;
       for (;;) {
-        if (gPlayFlush) { gPlayTail = gPlayHead; gPlayFlush = false; }
+        if (gPlayFlush) { gPlayTail = gPlayHead; gPlayFlush = false; primed = false; }
         uint32_t avail = playAvail();
-        if (avail == 0) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        if (avail == 0) { primed = false; waitingSince = 0; vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        if (!primed) {
+          if (waitingSince == 0) waitingSince = millis();
+          if (avail < PREBUFFER && millis() - waitingSince < PREBUFFER_WAIT_MS) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+          }
+          primed = true;
+          waitingSince = 0;
+        }
         int n = avail > 256 ? 256 : (int)avail;
         for (int i = 0; i < n; i++) { buf[i] = gPlay[gPlayTail]; gPlayTail = (gPlayTail + 1) % PLAY_RING; }
         speaker.writeSamples(buf, n);             // blocks ~16 ms; this task is the only caller
@@ -83,6 +100,10 @@ code:
     static bool gThinking = false;                // between "end" and the first reply audio
     static unsigned long gThinkingSince = 0;
     static unsigned long gErrorUntil = 0;         // flash red after a backend error
+    static uint32_t gSendFail = 0;                // sendBIN/sendTXT calls that returned false
+    static uint32_t gWsDrops = 0;                 // WebSocket disconnects since boot
+
+    static void wsSendBin(uint8_t* data, size_t len) { if (!ws.sendBIN(data, len)) gSendFail++; }
 
     static bool contains(const uint8_t* p, size_t len, const char* needle) {
       size_t n = strlen(needle);
@@ -103,9 +124,21 @@ code:
           logEvent("ws", "\"connected\"");
           break;
         case WStype_DISCONNECTED:
-          if (gWsUp) logEvent("ws", "\"disconnected\"");
+          if (gWsUp) {
+            gWsDrops++;
+            char v[96];
+            snprintf(v, sizeof(v), "\"disconnected heap=%u minheap=%u send_fail=%u\"",
+                     (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)gSendFail);
+            logEvent("ws", v);
+          }
           gWsUp = false;
           break;
+        case WStype_ERROR: {
+          char v[96];
+          snprintf(v, sizeof(v), "\"ws_error len=%u heap=%u\"", (unsigned)length, (unsigned)ESP.getFreeHeap());
+          logEvent("ws", v);
+          break;
+        }
         case WStype_BIN:
           gThinking = false;
           pushPlay(payload, length);
@@ -192,7 +225,9 @@ code:
     else             ws.begin(BACKEND_HOST, BACKEND_PORT, "/ws");
     ws.onEvent(onWs);
     ws.setReconnectInterval(2000);                // reconnects on its own after drops
-    ws.enableHeartbeat(15000, 3000, 2);           // notice a dead connection within ~20 s
+    // Ping every 15 s; give up after 3 pongs each missing for 10 s. A tighter setting (3 s, 2 misses)
+    // dropped healthy connections on weak WiFi (-80 dBm), where replies occasionally take seconds.
+    ws.enableHeartbeat(15000, 10000, 3);
 
     xTaskCreatePinnedToCore(playTask, "playTask", 4096, nullptr, 2, nullptr, 0);
   loop: |
@@ -203,16 +238,15 @@ code:
     unsigned long now = millis();
 
     // --- keep WiFi up (non-blocking; auto-reconnect usually handles it) ---
-    static unsigned long lastScan = 0;
-    if (WiFi.status() != WL_CONNECTED && now - lastScan > 15000) {
-      lastScan = now;
-      logWifiScan();
-      lastWifiTry = 0;                            // retry right after the scan
-    }
-    if (WiFi.status() != WL_CONNECTED && now - lastWifiTry > 10000) {
-      lastWifiTry = millis();
+    // Each connect attempt gets 20 s undisturbed (weak signal can be slow); before every third
+    // attempt, scan and log the visible networks to help diagnose a wrong name or 5 GHz-only WiFi.
+    static unsigned attempts = 0;
+    if (WiFi.status() != WL_CONNECTED && now - lastWifiTry > 20000) {
+      if (attempts++ % 3 == 2) logWifiScan();
       WiFi.begin(WIFI_SSID, WIFI_PASS);
+      lastWifiTry = millis();
     }
+    if (WiFi.status() == WL_CONNECTED) attempts = 0;
     ws.loop();
 
     // --- lost the backend mid-question: stop listening ---
@@ -241,7 +275,7 @@ code:
           if (avail == 0) break;
           int n = avail > (uint32_t)CHUNK_SAMPLES ? CHUNK_SAMPLES : (int)avail;
           for (int i = 0; i < n; i++) { chunkBuf[i] = gRing[gTail]; gTail = (gTail + 1) % RING; }
-          ws.sendBIN((uint8_t*)chunkBuf, n * 2);
+          wsSendBin((uint8_t*)chunkBuf, n * 2);
         }
         ws.sendTXT("{\"type\":\"end\"}");
         gThinking = true;
@@ -255,7 +289,7 @@ code:
         uint32_t avail = (gHead - gTail + RING) % RING;
         if (avail < (uint32_t)CHUNK_SAMPLES) break;
         for (int i = 0; i < CHUNK_SAMPLES; i++) { chunkBuf[i] = gRing[gTail]; gTail = (gTail + 1) % RING; }
-        ws.sendBIN((uint8_t*)chunkBuf, CHUNK_SAMPLES * 2);
+        wsSendBin((uint8_t*)chunkBuf, CHUNK_SAMPLES * 2);
       }
     }
 
@@ -271,9 +305,11 @@ code:
     // --- diagnostics for `atech monitor` every 5 s ---
     if (now - lastDiag > 5000) {
       lastDiag = now;
-      char v[160];
-      snprintf(v, sizeof(v), "\"wifi=%s rssi=%d ws=%d ip=%s play_dropped=%u\"",
+      char v[220];
+      snprintf(v, sizeof(v), "\"wifi=%s rssi=%d ws=%d ip=%s play_dropped=%u heap=%u minheap=%u maxblock=%u send_fail=%u drops=%u\"",
                wifiStatusName(WiFi.status()), (int)WiFi.RSSI(), gWsUp ? 1 : 0,
-               WiFi.localIP().toString().c_str(), (unsigned)gPlayDropped);
+               WiFi.localIP().toString().c_str(), (unsigned)gPlayDropped,
+               (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+               (unsigned)gSendFail, (unsigned)gWsDrops);
       logEvent("diag", v);
     }
